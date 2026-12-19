@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"log"
+	"time"
 
 	"github.com/berezovskyi/domain-monitor/configuration"
 	"github.com/wneessen/go-mail"
@@ -94,7 +95,21 @@ func (m *MailerService) TestMail(to string) error {
 	return nil
 }
 
-func (m *MailerService) SendAlert(to string, fqdn string, alert configuration.Alert) error {
+func (m *MailerService) SendAlert(to string, fqdn string, expiry time.Time) error {
+	date := expiry.UTC().Format("2 January 2006 at 15:04 UTC")
+	body := fmt.Sprintf("Your domain %s expires on %s. Please renew it as soon as possible.", fqdn, date)
+	if !expiry.After(time.Now()) {
+		body = fmt.Sprintf("Your domain %s expired on %s. Please renew it as soon as possible.", fqdn, date)
+	}
+	return m.sendNotification(to, "Domain Expiration Alert: "+fqdn, body)
+}
+
+func (m *MailerService) SendRenewal(to, fqdn string, expiry time.Time) error {
+	body := fmt.Sprintf("Your domain %s has been renewed. It is now valid until %s.", fqdn, expiry.UTC().Format("2 January 2006 at 15:04 UTC"))
+	return m.sendNotification(to, "Domain Renewed: "+fqdn, body)
+}
+
+func (m *MailerService) sendNotification(to, subject, body string) error {
 	msg := mail.NewMsg()
 	if err := msg.From(m.from); err != nil {
 		log.Printf("❌ failed to set FROM address: %s", err)
@@ -104,10 +119,7 @@ func (m *MailerService) SendAlert(to string, fqdn string, alert configuration.Al
 		log.Printf("❌ failed to set TO address: %s", err)
 		return err
 	}
-	msg.Subject("Domain Expiration Alert: " + fqdn)
-
-	body := fmt.Sprintf("Your domain %s is expiring in %s. Please renew it as soon as possible.", fqdn, alert)
-
+	msg.Subject(subject)
 	msg.SetBodyString(mail.TypeTextPlain, body)
 
 	if err := m.client.DialAndSend(msg); err != nil {

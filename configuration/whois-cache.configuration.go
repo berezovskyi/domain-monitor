@@ -1,6 +1,7 @@
 package configuration
 
 import (
+	"fmt"
 	"log"
 	"os"
 	"time"
@@ -29,7 +30,8 @@ type WhoisCache struct {
 	// Send the 3 day alert
 	Sent3DayAlert bool `yaml:"sent3DayAlert" json:"sent3DayAlert"`
 	// Date of the last alert sent
-	LastAlertSent time.Time `yaml:"lastAlertSent" json:"lastAlertSent"`
+	LastAlertSent  time.Time `yaml:"lastAlertSent" json:"lastAlertSent"`
+	RenewalPending bool      `yaml:"renewalPending,omitempty" json:"-"`
 }
 
 type WhoisCacheFile struct {
@@ -67,7 +69,7 @@ func (w *WhoisCacheStorage) GetAll() []WhoisCache {
 	return w.FileContents.Entries
 }
 
-func (w *WhoisCacheStorage) Add(fqdn string) {
+func (w *WhoisCacheStorage) Add(fqdn string) error {
 	// Create a new entry
 	newEntry := WhoisCache{
 		FQDN:        fqdn,
@@ -76,12 +78,13 @@ func (w *WhoisCacheStorage) Add(fqdn string) {
 	}
 
 	// Perform the whois query for the new domain
-	newEntry.Refresh()
+	err := newEntry.Refresh()
 
 	// Add the entry to the list
 	w.FileContents.Entries = append(w.FileContents.Entries, newEntry)
 	// Flush the cache to disk
 	w.Flush()
+	return err
 }
 
 func (w *WhoisCacheStorage) Refresh() {
@@ -134,29 +137,60 @@ func (w *WhoisCache) IsExpired() bool {
 	return time.Since(w.LastUpdated) > 30*24*time.Hour
 }
 
-func (w *WhoisCache) Refresh() {
-	// Perform the whois query
+func (w *WhoisCache) Expiration() time.Time {
+	if w.WhoisInfo.Domain != nil && w.WhoisInfo.Domain.ExpirationDateInTime != nil {
+		return *w.WhoisInfo.Domain.ExpirationDateInTime
+	}
+	return time.Time{}
+}
+
+func (w *WhoisCache) Refresh() (err error) {
+	defer func() {
+		if err != nil {
+			log.Printf("WHOIS refresh for %s failed: %s", w.FQDN, err)
+		}
+	}()
+
 	whoisRaw, err := whois.Whois(w.FQDN)
 	if err != nil {
-		log.Printf("Error querying whois for %s: %s", w.FQDN, err)
-		return
+		return err
 	}
 
-	// Parse the whois response
 	whoisInfo, err := whoisparser.Parse(whoisRaw)
 	if err != nil {
-		log.Printf("Error parsing whois for %s: %s", w.FQDN, err)
 		if err == whoisparser.ErrNotFoundDomain {
 			w.NxDomain = true
 		}
-		return
+		return err
 	}
 
-	// Update the object
-	w.WhoisInfo = whoisInfo
-	w.LastUpdated = time.Now()
+	return w.updateWhois(whoisInfo, time.Now())
+}
 
+func (w *WhoisCache) updateWhois(info whoisparser.WhoisInfo, now time.Time) error {
+	previousExpiry := w.Expiration()
+	newEntry := WhoisCache{WhoisInfo: info}
+	expiry := newEntry.Expiration()
+	// Keep the last known expiration available for retrying or detecting a renewal.
+	if expiry.IsZero() && !previousExpiry.IsZero() {
+		return fmt.Errorf("response has no expiration date")
+	}
+
+	if !previousExpiry.IsZero() && expiry.After(previousExpiry) && expiry.After(now) {
+		w.RenewalPending = w.RenewalPending || !w.LastAlertSent.IsZero() ||
+			w.Sent2MonthAlert || w.Sent1MonthAlert || w.Sent2WeekAlert || w.Sent1WeekAlert || w.Sent3DayAlert
+		w.Sent2MonthAlert = false
+		w.Sent1MonthAlert = false
+		w.Sent2WeekAlert = false
+		w.Sent1WeekAlert = false
+		w.Sent3DayAlert = false
+		w.LastAlertSent = time.Time{}
+	}
+	w.WhoisInfo = info
+	w.LastUpdated = now
+	w.NxDomain = false
 	log.Printf("📄 Refreshed whois for %s", w.FQDN)
+	return nil
 }
 
 // Flush the whois cache to its storage
